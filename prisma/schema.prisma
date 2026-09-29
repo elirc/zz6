@@ -1,0 +1,180 @@
+// What this file does: Defines the intended PostgreSQL data model for the compliance portal.
+// What calls it: `prisma generate`, `prisma db push`, and future Prisma-backed repositories.
+// What it calls: Prisma's schema parser and migration engine.
+// Junior pitfall: Modeling policy versions directly on `Policy` and losing the audit trail that legal/compliance products need.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum PlatformRole {
+  PLATFORM_ADMIN
+  NONE
+}
+
+enum OrgRole {
+  ORG_OWNER
+  COMPLIANCE_MANAGER
+  EMPLOYEE
+  AUDITOR
+}
+
+enum PolicyVersionStatus {
+  DRAFT
+  PUBLISHED
+  ARCHIVED
+}
+
+enum AcknowledgmentStatus {
+  PENDING
+  ACKNOWLEDGED
+  OVERDUE
+  EXEMPTED
+}
+
+enum ExceptionStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+model Tenant {
+  id              String            @id
+  name            String
+  memberships     Membership[]
+  policies        Policy[]
+  policyVersions  PolicyVersion[]
+  acknowledgments Acknowledgment[]
+  exceptions      ExceptionRequest[]
+  auditLogs       AuditLog[]
+  createdAt       DateTime          @default(now())
+}
+
+model User {
+  id                  String              @id
+  fullName            String
+  email               String              @unique
+  platformRole        PlatformRole        @default(NONE)
+  memberships         Membership[]
+  createdPolicies     PolicyVersion[]     @relation("PolicyVersionCreatedBy")
+  acknowledgments     Acknowledgment[]
+  requestedExceptions ExceptionRequest[]  @relation("ExceptionRequestedBy")
+  reviewedExceptions  ExceptionRequest[]  @relation("ExceptionReviewedBy")
+  auditLogs           AuditLog[]
+  createdAt           DateTime            @default(now())
+}
+
+model Membership {
+  id        String   @id
+  tenantId  String
+  userId    String
+  role      OrgRole
+  tenant    Tenant   @relation(fields: [tenantId], references: [id])
+  user      User     @relation(fields: [userId], references: [id])
+  policies  Policy[] @relation("PolicyOwnerMembership")
+  createdAt DateTime @default(now())
+
+  @@unique([tenantId, userId])
+}
+
+model Policy {
+  id                String          @id
+  tenantId          String
+  ownerMembershipId String
+  key               String
+  title             String
+  category          String
+  currentVersionId  String?
+  tenant            Tenant          @relation(fields: [tenantId], references: [id])
+  ownerMembership   Membership      @relation("PolicyOwnerMembership", fields: [ownerMembershipId], references: [id])
+  currentVersion    PolicyVersion?  @relation("PolicyCurrentVersion", fields: [currentVersionId], references: [id])
+  versions          PolicyVersion[] @relation("PolicyVersions")
+  acknowledgments   Acknowledgment[]
+  exceptions        ExceptionRequest[]
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  @@unique([tenantId, key])
+}
+
+model PolicyVersion {
+  id               String              @id
+  tenantId         String
+  policyId         String
+  versionNumber    Int
+  status           PolicyVersionStatus
+  changeSummary    String
+  bodyMarkdown     String
+  requiredRoles    OrgRole[]
+  ackWindowDays    Int
+  effectiveAt      DateTime
+  publishedAt      DateTime?
+  createdByUserId  String
+  tenant           Tenant              @relation(fields: [tenantId], references: [id])
+  policy           Policy              @relation("PolicyVersions", fields: [policyId], references: [id])
+  createdBy        User                @relation("PolicyVersionCreatedBy", fields: [createdByUserId], references: [id])
+  acknowledgments  Acknowledgment[]
+  exceptions       ExceptionRequest[]
+  currentForPolicy Policy?             @relation("PolicyCurrentVersion")
+  createdAt        DateTime            @default(now())
+
+  @@unique([policyId, versionNumber])
+}
+
+model Acknowledgment {
+  id              String               @id
+  tenantId        String
+  policyId        String
+  policyVersionId String
+  userId          String
+  status          AcknowledgmentStatus
+  dueAt           DateTime
+  acknowledgedAt  DateTime?
+  exceptionId     String?
+  tenant          Tenant               @relation(fields: [tenantId], references: [id])
+  policy          Policy               @relation(fields: [policyId], references: [id])
+  policyVersion   PolicyVersion        @relation(fields: [policyVersionId], references: [id])
+  user            User                 @relation(fields: [userId], references: [id])
+  exception       ExceptionRequest?    @relation(fields: [exceptionId], references: [id])
+  createdAt       DateTime             @default(now())
+}
+
+model ExceptionRequest {
+  id                    String           @id
+  tenantId              String
+  policyId              String
+  policyVersionId       String
+  acknowledgmentId      String           @unique
+  requesterUserId       String
+  reviewerUserId        String?
+  status                ExceptionStatus
+  reason                String
+  businessJustification String
+  decisionNote          String?
+  requestedAt           DateTime         @default(now())
+  reviewedAt            DateTime?
+  tenant                Tenant           @relation(fields: [tenantId], references: [id])
+  policy                Policy           @relation(fields: [policyId], references: [id])
+  policyVersion         PolicyVersion    @relation(fields: [policyVersionId], references: [id])
+  acknowledgment        Acknowledgment?
+  requester             User             @relation("ExceptionRequestedBy", fields: [requesterUserId], references: [id])
+  reviewer              User?            @relation("ExceptionReviewedBy", fields: [reviewerUserId], references: [id])
+}
+
+model AuditLog {
+  id          String   @id
+  tenantId    String
+  actorUserId String
+  entityType  String
+  entityId    String
+  action      String
+  details     Json
+  occurredAt  DateTime @default(now())
+  tenant      Tenant   @relation(fields: [tenantId], references: [id])
+  actor       User     @relation(fields: [actorUserId], references: [id])
+}
