@@ -16,18 +16,22 @@
 **Why read this:** Every request passes through tenant-aware session resolution here.
 **What to look for:** `getSessionContext()`, `resolveSessionContext()`, and the membership requirement for non-platform users.
 **What to trace:** Called by `src/app/api/policies/route.ts`, `src/app/api/exceptions/route.ts`, `src/app/api/reports/compliance/route.ts`, and `src/app/layout.tsx`.
+**Correction:** `getSessionContext()` is called directly by all seven non-session route files (the three above plus `dashboard/route.ts`, `acknowledgments/[acknowledgmentId]/route.ts`, `exceptions/[exceptionId]/decision/route.ts`, `policies/[policyId]/versions/route.ts`). `src/app/layout.tsx` does not call it directly; it calls `getSessionPayload()` in `src/services/session-service.ts:25-31`, which does. `src/app/api/session/route.ts` uses `resolveSessionContext()` and the two constants instead.
 **What a junior would likely miss:** Authentication is not enough; the active tenant is part of the security boundary.
+**Also look for:** line 18. With no cookie, the code does not reject the request; it picks `profile-acme-compliance`, a privileged role. That one `??` decides what an anonymous caller can do. See [auth-and-permissions.md Finding 1](../architecture/auth-and-permissions.md#findings).
 
 ## Step 4 — src/lib/auth/permissions.ts
 **Why read this:** This file makes RBAC reviewable because the permission matrix is centralized.
 **What to look for:** `orgRolePermissions`, `platformRolePermissions`, `hasPermission()`, and `requirePermission()`.
 **What to trace:** Called by `src/services/policy-service.ts`, `src/services/acknowledgment-service.ts`, `src/services/exception-service.ts`, and `src/services/report-service.ts`.
 **What a junior would likely miss:** Services still need resource-level ownership checks even after a permission passes.
+**Also look for:** which of the eleven permissions are never checked. Only `session:switch` never appears outside this file; `acknowledgment:read:*` is checked at `acknowledgment-service.ts:24` and `audit:read` at `dashboard-service.ts:22`.
 
 ## Step 5 — src/repositories/policy-repository.ts
 **Why read this:** It demonstrates the repository boundary and explicit tenant scoping.
 **What to look for:** `listPoliciesByTenant()`, `findPolicyById()`, and the inline comments on tenant filters.
 **What to trace:** Called by `src/services/policy-service.ts` and `src/services/report-service.ts`.
+**Correction:** it is also called by `src/services/acknowledgment-service.ts:19` and `src/services/exception-service.ts:25`, which both import `listPoliciesByTenant()` and `listPolicyVersionsByTenant()` to build their view models. `dashboard-service.ts` does not import it.
 **What a junior would likely miss:** Repository helpers are security-sensitive because a missing tenant filter becomes a cross-tenant leak.
 
 ## Step 6 — src/services/policy-service.ts
@@ -40,6 +44,7 @@
 **Why read this:** It shows a real state machine instead of plain CRUD.
 **What to look for:** `requestException()`, `reviewException()`, and the `record.status !== "PENDING"` guard.
 **What to trace:** Called by `src/app/api/exceptions/route.ts`, `src/app/api/exceptions/[exceptionId]/decision/route.ts`, and `src/services/dashboard-service.ts`.
+**Addition:** also called by `src/services/report-service.ts:13,34` (`listExceptionsForViewer()`). The dashboard only uses `countPendingExceptions()`.
 **What a junior would likely miss:** The approval decision also changes acknowledgment state, so the exception itself is not the only record that matters.
 
 ## Step 8 — src/services/report-service.ts

@@ -62,7 +62,7 @@ Options considered:
   Cons: backend does not really enforce anything.
   Future pain: teaches the wrong lesson.
 - Custom demo-session cookie plus backend enforcement
-  Pros: the auth path is visible in code and every request still enforces auth and RBAC.
+  Pros: the auth path is visible in code and every service still enforces RBAC against the resolved session. (Note: there is no authentication step — the cookie is an unsigned profile id, and no cookie means the compliance manager; see the reality check at the end of this file.)
   Cons: not a full production identity system.
   Future pain: would need replacement for real deployment, but service authorization already has the right shape.
 Chosen: Custom demo-session cookie plus backend enforcement.
@@ -221,3 +221,46 @@ Reviewer focus:
 - `src/tests/exception-state-transition.test.ts`
   Verify the test guards the real production risk, not just superficial output.
 Junior reviewer miss: Approving the UI because it looks complete without checking that cache invalidation preserves tenant boundaries.
+
+## Reality check: what the code shows today
+
+The stages above describe intent. This section records, with file:line evidence, where the shipped code matches it and where it does not. Everything here is by reading; nothing was executed. Each item ends with a **Check** you can confirm in the code.
+
+### Stage 1 (multi-tenancy) — mostly delivered
+- Every repository function filters by `tenantId` (for example `src/repositories/policy-repository.ts:17-20`, `src/repositories/exception-repository.ts:25-30`), and cross-tenant ids produce 404s rather than 403s.
+- Services still read the global store in a few places (`policy-service.ts:62`, `:88-93`; `exception-service.ts:35`; `dashboard-service.ts:23`), and every viewer receives every tenant's session profiles (`src/lib/auth/session.ts:53-55`, used by `dashboard-service.ts:27`).
+- **Check:** `listSessionProfiles()` returns `getMockDb().sessionProfiles` with no tenant filter.
+
+### Stage 2 (Prisma schema plus mock repositories) — the schema is not used at runtime
+- No file under `src` imports `@prisma/client`; all persistence is `src/lib/mock/mock-db.ts`, a `globalThis` singleton that is reset only by `resetMockDb()` (`:75-77`). Restarting the server discards every write.
+- Writes mutate objects in place (`Object.assign` in `acknowledgment-repository.ts:60`, `exception-repository.ts:67`), but every mutating service runs inside `withMockTransaction()` (`src/lib/mock/mock-db.ts:83-97`), which swaps in a `structuredClone` of the store and restores the original on any throw. `src/tests/workflow-atomicity.test.ts` pins the rollback for create, publish, review and acknowledge.
+- **Check:** a search for `@prisma/client` under `src` finds nothing.
+
+### Stage 3 (auth and permissions) — RBAC yes, authentication no
+- The cookie holds a profile id, is set with `httpOnly: false` and no signature (`src/app/api/session/route.ts:29-33`), and a missing cookie resolves to `profile-acme-compliance` (`session.ts:13`, `:18`). Any caller can therefore act as any seeded persona, and an anonymous caller acts as a compliance manager.
+- A failed switch resets the cookie to that same default (`route.ts:36-43`).
+- **Check:** `getSessionContext()` contains no password, token, or signature verification — only a cookie read and a lookup.
+
+### Stage 4 (workflows) — guards exist for exceptions, not for acknowledgments
+- `reviewException()` enforces `PENDING`-only review (`exception-service.ts:152-158`).
+- `acknowledgePolicy()` rejects `EXEMPTED` (`acknowledgment-service.ts:75-77`) and is idempotent for `ACKNOWLEDGED` (`:79`).
+- Nothing writes `OVERDUE`; `isPast()` (`src/lib/utils/date.ts:16-18`) has no caller.
+- Publishing a new version does not close the previous version's open acknowledgments (`policy-service.ts:188-221` only creates).
+- **Check:** search `src/services` for the string `"OVERDUE"` — it appears only in read filters (`dashboard-service.ts:31`, `report-service.ts:32`, `:52`) and in the exception eligibility checks (`exception-service.ts:99`, `:169`), never in a write.
+
+### Stage 5 (client data) — invalidation is thorough, failure handling is not
+- Each mutation hook invalidates the dashboard, policies, exceptions (except `useCreatePolicy()`), and compliance-report keys.
+- `fetchJson()` surfaces only `error.message` (`src/hooks/api-client.ts:19-24`), so a 500 from an unmapped `ZodError` shows "An unexpected error occurred." with no field details.
+- **Check:** `src/lib/http/api.ts:24-48` has exactly two branches: `AppError` and everything else.
+
+### Stage 6 (verification) — four focused tests plus an atomicity suite
+- `src/tests/*.test.ts` holds four single-test files (authoring permission, schema rejection, exception transition, tenant isolation) plus `workflow-atomicity.test.ts`, which covers input preflight, rollback, acknowledgment idempotency, exception eligibility and the employee dashboard. None covers routes, the session cookie, or reports.
+- **Check:** `package.json` `test` runs `node node_modules/tsx/dist/cli.mjs --test src/tests/*.test.ts`, so `npm install` is required first.
+
+### What the next slice should contain
+1. Replace the default-profile fallback with a 401 (or the least-privileged profile) and stop resetting the cookie on failure.
+2. Map `ZodError` and JSON parse failures to 400 in `handleRouteError()` / `parseJson()`.
+3. Compute `OVERDUE` on read.
+4. Close or supersede previous-version acknowledgments when publishing.
+5. Add route-level tests for items 1 and 2, written to fail first.
+
